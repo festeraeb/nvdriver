@@ -377,6 +377,7 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0x28, 0), (0x2c, 0), (0xf4, 0), (0xf8, 0),
 ];
 const CONTEXT_LIMIT: usize = 0x180000; // original + clone of a GP104 main image (0xb8b00 measured on a GTX 1070)
+pub(crate) const TESLA_P4_DEVICE: u16 = 0x1bb3;
 const GPFIFO_BYTES: usize = 2 * PAGE as usize;
 const GOLDEN_BUFFER_OFFSET: usize = CONTEXT_PREFIX + CONTEXT_LIMIT + GPFIFO_BYTES;
 const SCRATCH_MAPPED_BYTES: usize = GOLDEN_BUFFER_OFFSET + GOLDEN_BUFFER_BYTES;

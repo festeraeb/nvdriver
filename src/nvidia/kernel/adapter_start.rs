@@ -1854,7 +1854,19 @@ fn boot_maxwell_pascal_pre_gsp(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107) {
         crate::gp107_firmware::set_chip_dir(profile.id);
-        let fb_bytes = nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?;
+        let device = (profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104)
+            .then(|| lease.device()).transpose()?;
+        let p4 = device == Some(crate::gp107_firmware::TESLA_P4_DEVICE);
+        let mut fb_bytes = if p4 {
+            0
+        } else {
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| guard.read(reg))?
+        };
+        // A GTX 1070 with a live framebuffer keeps the original warm path.
+        if p4 || (device == Some(0x1b81) && (fb_bytes == 0 || guard.has_retained_devinit_dma())) {
+            guard = crate::devinit_bringup::gp104_posted_registers(lease, guard)?;
+            fb_bytes = nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard).ok_or(-5)?;
+        }
         if fb_bytes <= 512 << 20 {
             return Err(-19);
         }
