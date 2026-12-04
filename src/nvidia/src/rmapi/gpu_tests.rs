@@ -17385,7 +17385,7 @@ fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
 }
 
 #[test]
-fn gp102_recorded_engine_list_is_board_scoped() {
+fn gp10x_recorded_engine_lists_are_board_scoped() {
     for (boot, pci) in [
         (0x1320_00a1, 0x1b06_10de),
         (0x1320_00a1, 0x1b00_10de),
@@ -17394,6 +17394,9 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         (0x1370_00a1, 0x1c82_10de),
         (0x1370_00a1, 0x1cba_10de),
         (0x1340_00a1, 0x1b06_10de),
+        (0x1360_00a1, 0x1c07_10de),
+        (0x1320_00a1, 0x1c07_10de),
+        (0x1320_00a1, 0x1b81_10de),
     ] {
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
@@ -17406,12 +17409,19 @@ fn gp102_recorded_engine_list_is_board_scoped() {
         registers[1] = 1;
         node.gpu_attach_registers(0, &registers).unwrap();
         let mut expected = std::vec![0xa5; kernel_ce::ENGINES_BYTES];
-        if pci == 0x1b06_10de && boot == 0x1320_00a1 {
+        if (pci == 0x1b06_10de && boot == 0x1320_00a1)
+            || (pci == 0x1b81_10de && boot == 0x1340_00a1)
+        {
             expected[..4].copy_from_slice(&10u32.to_le_bytes());
             for (i, engine) in [1u32, 9, 10, 11, 12, 0x13, 0x1b, 0x1c, 0x22, 0x26]
                 .iter()
                 .enumerate()
             {
+                expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
+            }
+        } else if pci == 0x1c07_10de && boot == 0x1360_00a1 {
+            expected[..4].copy_from_slice(&7u32.to_le_bytes());
+            for (i, engine) in [1u32, 9, 10, 11, 12, 0x22, 0x26].iter().enumerate() {
                 expected[4 + 4 * i..8 + 4 * i].copy_from_slice(&engine.to_le_bytes());
             }
         } else if matches!(pci, 0x1cba_10de | 0x1c82_10de) {
