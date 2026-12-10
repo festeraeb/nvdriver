@@ -2374,7 +2374,7 @@ fn serve_gp107_runtime(
         }
         let stopped = park_legacy_runtime(pci, clock);
         if gp102 {
-            crate::gp102_events::stop(pci);
+            crate::gp102_events::stop(pci, !stopped);
         }
         crate::rmapi_node::deactivate_runtime_checked(pci, !stopped)
             .map_err(Gp107RuntimeError::Uncertain)
