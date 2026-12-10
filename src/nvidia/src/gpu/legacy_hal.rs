@@ -191,6 +191,13 @@ pub mod chip {
         pub const fn is_pascal(self) -> bool {
             !self.is_maxwell()
         }
+
+        /// Whether the signed Pascal runtime loads and starts the NVENC0 encoder ucode on this
+        /// chip. The only image the runtime has (`gp107-nvenc.fw`) is the GP107 one, so no other
+        /// chip may be given it, even though GP102/GP104/GP106 share the rest of that runtime.
+        pub const fn starts_gp107_encoder(self) -> bool {
+            matches!(self, Self::Gp107)
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1949,6 +1956,17 @@ mod tests {
             self.bytes[start..start + length].copy_from_slice(&value.to_le_bytes()[..length]);
             Ok(())
         }
+    }
+
+    #[test]
+    fn only_gp107_starts_the_gp107_encoder_firmware() {
+        use chip::ChipId::*;
+        for chip in [
+            Gm107, Gm108, Gm200, Gm204, Gm206, Gp100, Gp102, Gp104, Gp106, Gp108,
+        ] {
+            assert!(!chip.starts_gp107_encoder(), "{chip:?}");
+        }
+        assert!(Gp107.starts_gp107_encoder());
     }
 
     #[test]
