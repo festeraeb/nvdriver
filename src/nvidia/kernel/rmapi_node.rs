@@ -2402,6 +2402,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             }
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
             nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
             if crate::gsp_bringup::has_active_session(gpu_id) {
                 crate::gsp_bringup::teardown_gsp_rm(gpu_id);
             }
@@ -2429,6 +2430,15 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
             return stopped;
+        }
+        // No GPU id any more (removed): only a stopped GP102 event slot can be left to free,
+        // in the same lock order as above.
+        if crate::gp102_events::awaits_release(pci) {
+            nv_rs_rm_api_unlock();
+            nv_rs_rmapi_node_lock();
+            crate::gp102_events::release_stopped(pci);
+            nv_rs_rmapi_node_unlock();
+            nv_rs_rm_api_lock();
         }
     }
     Err(-19)
