@@ -17384,6 +17384,72 @@ fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
     );
 }
 
+/// GP102/GP104/GP106 answer an inactive GPC with an empty TPC mask (GTX 1070 discovery asks for
+/// one), but only for a gpcId the mask table can hold. Every other chip refuses any GPC past its
+/// active count.
+#[test]
+fn pascal_inactive_gpc_tpc_mask_reply_is_bounded() {
+    let fs = GrFloorsweeping {
+        gpc_mask: 0x07,
+        tpc_masks: [0x1f, 0x1f, 0x0f, 0, 0, 0, 0, 0],
+    };
+    for (boot0, pci, inactive_ok) in [
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1340_00a1, 0x1b81_10de, true),
+        (0x1360_00a1, 0x1c03_10de, true),
+        (0x1370_00a1, 0x1c82_10de, false),
+        (0x1400_00a1, 0x1db5_10de, false),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        let mut facts = GpuFacts::new(boot0, pci, pci, 0xa1);
+        facts.gr_fs = Some(fs);
+        g.facts = Some(facts);
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(0, true, 1);
+        let client = root(&mut node, &who);
+        let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(st, 0);
+        let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(st, 0);
+        let mut ask = |gpc: u32| -> (u32, u32) {
+            let mut params = std::vec![0xa5u8; 24];
+            params[0x10..0x14].copy_from_slice(&gpc.to_le_bytes());
+            let mut req = [0u8; 32];
+            req[0..4].copy_from_slice(&client.to_le_bytes());
+            req[4..8].copy_from_slice(&subdev.to_le_bytes());
+            req[8..12].copy_from_slice(&CMD_GR_TPC_MASK.to_le_bytes());
+            req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+            req[24..28].copy_from_slice(&24u32.to_le_bytes());
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+            assert_eq!(rc, 0);
+            (word(&top, 28), word(&params, 0x14))
+        };
+        assert_eq!(ask(2), (0, 0x0f), "{boot0:08x}");
+        let inactive = if inactive_ok {
+            (0, 0)
+        } else {
+            (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5)
+        };
+        for gpc in [3, 7] {
+            assert_eq!(ask(gpc), inactive, "{boot0:08x} gpc {gpc}");
+        }
+        for gpc in [8, 1000, u32::MAX] {
+            assert_eq!(
+                ask(gpc),
+                (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5),
+                "{boot0:08x} gpc {gpc}"
+            );
+        }
+    }
+}
+
 #[test]
 fn gp102_recorded_engine_list_is_board_scoped() {
     for (boot, pci) in [

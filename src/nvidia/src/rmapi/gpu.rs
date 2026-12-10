@@ -11106,11 +11106,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_GR_TPC_MASK => match &gpu.gr_fs {
                 Some(fs) => {
                     let gpc_id = get(params, 0x10);
-                    if gpc_id < fs.gpc_mask.count_ones() && (gpc_id as usize) < fs.tpc_masks.len() {
+                    let in_table = (gpc_id as usize) < fs.tpc_masks.len();
+                    if gpc_id < fs.gpc_mask.count_ones() && in_table {
                         put(params, 0x14, fs.tpc_masks[gpc_id as usize]);
                         status::OK
-                    } else if gpu.arch()[0] == 0x130 && matches!(gpu.arch()[1], 2 | 4 | 6) {
-                        // GTX 1070 discovery queries inactive GPCs; original-handler parity is unverified.
+                    } else if in_table
+                        && gpu.arch()[0] == 0x130
+                        && matches!(gpu.arch()[1], 2 | 4 | 6)
+                    {
+                        // GTX 1070 discovery queries inactive GPCs; original-handler parity is
+                        // unverified. Only a gpcId the mask table has a slot for gets the empty
+                        // mask; anything larger is not a GPC of any chip and stays an error.
                         put(params, 0x14, 0);
                         status::OK
                     } else {
