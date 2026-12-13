@@ -29,6 +29,7 @@ Output layout (little endian):
       netlist regions 4, 5, 6 and 7, rows of {addr, data} (sw_ctx: {addr, 0, data})
 
 Install the result under /lib/firmware/updates (searched before /lib/firmware):
+  sudo mkdir -p /lib/firmware/updates
   sudo cp -r <out>/nvidia /lib/firmware/updates/
 """
 import argparse
