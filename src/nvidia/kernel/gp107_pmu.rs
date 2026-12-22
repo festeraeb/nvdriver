@@ -17,7 +17,7 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp106_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
+    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp106_mclk, gp106_p106_100, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
 };
 
@@ -38,6 +38,7 @@ const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
 const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 // P106-090 (GP106, 5 SM) has a single GPC: controller 4 is present, controller 3 is absent.
+// The P106-100 (10 SM) has both and uses FLL_BASES (`gp106_p106_100::single_gpc`).
 const GP106_FLL_BASES: [u32; 3] = [0x1e0600, 0x136400, 0x136e00];
 const FLL_LOCK_ENABLED: u32 = gp107_clock_fll::FLL_LOCK_ENABLED;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
@@ -55,6 +56,8 @@ pub(super) struct ClockState {
     words: [u32; 18],
     gp102: bool,
     gp106: bool,
+    /// GP106 board with FLL controller 4 only (three controller pairs in `words`).
+    one_gpc: bool,
 }
 
 /// Snapshot the voltage command and active clock controllers before loading the
@@ -72,7 +75,10 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
     let mut state = [0; 18];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    let bases: &[u32] = if gp106 { &GP106_FLL_BASES } else { &FLL_BASES };
+    // GP106: the P106-090 has FLL controller 4 only; the P106-100 has both GPC controllers.
+    let one_gpc = gp106
+        && gp106_p106_100::single_gpc(guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR).map_err(|_| IO_ERROR)?);
+    let bases: &[u32] = if one_gpc { &GP106_FLL_BASES } else { &FLL_BASES };
     for (pair, &base) in state[2..].chunks_exact_mut(2).zip(bases) {
         pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
         pair[1] = read(guard, base + 0x58)?;
@@ -84,7 +90,7 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool, gp10
             pair[1] = read(guard, base + 0x58)?;
         }
     }
-    Ok(ClockState { words: state, gp102, gp106 })
+    Ok(ClockState { words: state, gp102, gp106, one_gpc })
 }
 
 #[inline(never)]
@@ -93,7 +99,7 @@ pub(super) fn verify_clock_state(
     state: &ClockState,
 ) -> Result<(), NvStatus> {
     let observed = read_clock_state(guard, state.gp102, state.gp106)?;
-    if !gp107_clock_fll::clock_state_matches(&state.words, &observed.words, state.gp102, state.gp106) {
+    if !gp107_clock_fll::clock_state_matches(&state.words, &observed.words, state.gp102, state.one_gpc) {
         return Err(INVALID_STATE);
     }
     Ok(())
@@ -224,6 +230,8 @@ pub(super) fn read_vin_fuses(
 pub(super) struct BoardGroups {
     gp102: bool,
     gp106: bool,
+    /// GP106 board with FLL controller 4 only (P106-090).
+    one_gpc: bool,
     voltage: ImageBuffer,
     clock: ClockBoard,
 }
@@ -452,11 +460,11 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, gp106: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, gp106: bool, pci_id: u32, boost3_delta_khz: i32) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, gp106, boost3_delta_khz)?, rom: image };
-        Ok(Self { voltage, clock, gp102, gp106 })
+        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, gp106, pci_id, boost3_delta_khz)?, rom: image };
+        Ok(Self { voltage, clock, gp102, gp106, one_gpc: gp106 && gp106_p106_100::single_gpc(pci_id) })
     }
 
     pub(super) fn is_gp102(&self) -> bool { self.gp102 }
@@ -480,8 +488,11 @@ impl BoardGroups {
             let offset = usize::from(u16::from_le_bytes([header[0x18], header[0x19]]));
             let pcir = header.get(offset..offset + 0x18).ok_or(-22)?;
             // The board data and measured clock path are for Quadro P2000 Mobile
-            // (10de:1cba, GP107) and P106-090 (10de:1c09, GP106).
-            let device_ok = gp102 || matches!(&pcir[6..8], [0xba, 0x1c] | [0x09, 0x1c]);
+            // (10de:1cba, GP107), P106-090 (10de:1c09, GP106) and P106-100 (10de:1c07, GP106).
+            let pci_id = u32::from_le_bytes([pcir[4], pcir[5], pcir[6], pcir[7]]);
+            let device_ok = gp102
+                || (gp106 && gp106_p106_100::clock_board(pci_id))
+                || (!gp106 && pcir[6..8] == [0xba, 0x1c]);
             if pcir[..6] != *b"PCIR\xde\x10" || !device_ok || pcir[0x14] != 0 {
                 return Err(-95);
             }
@@ -496,10 +507,10 @@ impl BoardGroups {
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, gp106, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, gp106, pci_id, 0)?,
                 rom: image,
             };
-            Ok(Self { voltage, clock, gp102, gp106 })
+            Ok(Self { voltage, clock, gp102, gp106, one_gpc: gp106 && gp106_p106_100::single_gpc(pci_id) })
         }
     }
 
@@ -536,13 +547,18 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, gp102, gp106, boost3_delta_khz)
+        let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        Self::from_image(image, fuses, gp102, gp106, pci_id, boost3_delta_khz)
     }
 
     #[inline(never)]
     fn make_clock_groups(
-        rom: &[u8], fuses: &gp107_clock_vin::Fuses, gp106: bool, boost3_delta_khz: i32,
+        rom: &[u8], fuses: &gp107_clock_vin::Fuses, gp106: bool, pci_id: u32, boost3_delta_khz: i32,
     ) -> Result<ImageBuffer, i32> {
+        // GP106: the P106-090 has one GPC and its own group builders; the P106-100 has both GPCs,
+        // takes the two-GPC builders and one board step on the FLL group.
+        let one_gpc = gp106 && gp106_p106_100::single_gpc(pci_id);
+        let p106_100 = gp106 && pci_id == gp106_p106_100::PCI_ID_P106_100;
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
@@ -560,10 +576,12 @@ impl BoardGroups {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 if gp106 => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload),
+                4 if one_gpc => gp107_clock_fll::serialize_group_gp106(rom, &domains, payload),
+                4 if p106_100 => gp107_clock_fll::serialize_group(rom, &domains, payload)
+                    .and_then(|()| gp106_p106_100::mark_non_gpc_controllers(payload)),
                 4 => gp107_clock_fll::serialize_group(rom, &domains, payload),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 if gp106 => gp107_clock_control::serialize_group_gp106(rom, &domains, payload),
+                6 if one_gpc => gp107_clock_control::serialize_group_gp106(rom, &domains, payload),
                 6 => gp107_clock_control::serialize_group(rom, &domains, payload),
                 _ => Err(INVALID_STATE),
             }
@@ -786,8 +804,9 @@ impl BoardGroups {
                 0x4c47_0190 + u32::from(group.class),
             )?;
             if group.class == 5 {
-                // GP106 (P106-090) faults the PMU on CLK_LOAD subtype 2; skip it on GP106.
-                if !self.gp106 {
+                // GP106 (P106-090) faults the PMU on CLK_LOAD subtype 2; skip it there. The
+                // original driver sends it on the P106-100 (subtype 2, 0x18), as on GP107.
+                if !self.one_gpc {
                     Self::load_vin(io, transport)?;
                 }
                 if (self.gp102 || self.gp106)
@@ -963,10 +982,11 @@ impl BoardGroups {
         let mut gpc_read = 0usize;
         for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
             if !gp102 && id > 4 { continue; }
-            if gp106 && id != 4 { continue; }
+            // GP106 reads the GPC controllers its FLL group lists: 4 alone on the P106-090 (its
+            // group has no controller 3), 3 and 4 on the P106-100.
             let scale = match gp107_clock_fll::frequency_scale(fll, domain, Some(id)) {
                 Ok(scale) => scale,
-                Err(_) if gp104 => continue,
+                Err(_) if gp104 || gp106 => continue,
                 Err(error) => return Err(error),
             };
             let khz = read_with_scale(io, scale, base)?;
@@ -1363,8 +1383,9 @@ impl Session {
                 // The clock registers were verified back at their baseline.
                 // Reset the Falcon rather than asking a halted/failed PMU to
                 // acknowledge detach, so restore() can release the WPR and
-                // fall back to the no-clock runtime in the same boot.
-                self.reset_on_stop = true;
+                // fall back to the no-clock runtime in the same boot. A PMU
+                // that still answers is detached: it does not take the reset.
+                self.reset_on_stop = pmu_unload::stop_by_reset_after_refused_start(self.transport.has_failed());
                 io.note(0x4c47_01b5, error as u32);
                 Err(StartError::Init(error))
             }
@@ -1693,8 +1714,11 @@ impl Session {
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
         let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102, board.gp106)?;
         // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
+        let low_rail_start = board.gp106
+            && gp106_p106_100::rail_starts_below_boost_minimum(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?);
+        io.note(0x4c47_0d16, initial_uv);
         if initial_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || (!board.is_gp102() && initial_uv < point.rail.minimum_uv)
+            || (!board.is_gp102() && !low_rail_start && initial_uv < point.rail.minimum_uv)
             || initial_uv >= point.rail.target_uv
             || initial.gpc_khz >= point.clocks.gpc_khz
             || initial.xbar_khz > point.clocks.xbar_khz
@@ -2106,7 +2130,7 @@ impl ClockHardware {
         // Decide the MCLK scope from register reads alone, before the rail or any clock moves:
         // a board outside the observed scope boosts its core clocks and leaves DRAM at P8.
         let mclk_p0 = if self.gp106 {
-            !self.thermal_guard.p0_denied()
+            !self.thermal_guard.p0_denied() && Self::p106_100_mclk_allowed(io)?
         } else {
             self.gp102
                 && crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) == 3
@@ -2117,9 +2141,11 @@ impl ClockHardware {
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
         let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102, self.gp106)?;
+        let low_rail_start = self.gp106
+            && gp106_p106_100::rail_starts_below_boost_minimum(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?);
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
-            || (!self.gp102 && actual_uv < self.peak.rail.minimum_uv)
+            || (!self.gp102 && !low_rail_start && actual_uv < self.peak.rail.minimum_uv)
             || actual_uv >= self.peak.rail.target_uv
             || clocks.gpc_khz >= self.peak.clocks.gpc_khz
             || clocks.xbar_khz > self.peak.clocks.xbar_khz
@@ -3382,6 +3408,9 @@ impl ClockHardware {
         }
         self.mclk_touched = false;
         if self.gp106 {
+            if io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_p106_100::PCI_ID_P106_100 {
+                return self.raise_mclk_p106_100(io, transport);
+            }
             return self.raise_mclk_gp106(io, transport);
         }
         if self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
@@ -3577,6 +3606,137 @@ impl ClockHardware {
         gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
     }
 
+    /// MCLK decision for a GP106 board, from register reads alone. The P106-090 always switches.
+    /// The P106-100 switches only with `gp10x_mclk_p0=3` and only from the P8 state the original
+    /// driver leaves (`0x132000 = 0x98010002`, REFMPLL `0x132024 = 0x00043b01`), the state its
+    /// scripts were recorded from; otherwise its core clocks are raised and DRAM stays at P8.
+    #[inline(never)]
+    fn p106_100_mclk_allowed(io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        if io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? != gp106_p106_100::PCI_ID_P106_100 {
+            return Ok(true);
+        }
+        if crate::adapter_start::effective_gp10x_mclk_p0(io.aperture.guard.pci_token()) != 3 {
+            return Ok(false);
+        }
+        let pll_ctrl = io.register(gp106_mclk::PLL_CTRL_REG)?;
+        let refmpll = io.register(0x0013_2024)?;
+        let at_p8 = gp106_mclk::mclk_at_p8(pll_ctrl, refmpll);
+        io.note(0x4c47_0d14, pll_ctrl);
+        io.note(0x4c47_0d15, refmpll);
+        Ok(at_p8)
+    }
+
+    #[inline(never)]
+    fn gp106_training_clean(io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        let mut clean = true;
+        for fbp in 0..gp106_mclk::FBP_COUNT {
+            let status = io.register(0x0090_0974 + (fbp as u32) * gp106_mclk::FBP_STRIDE)?;
+            clean &= status == 0;
+        }
+        Ok(clean)
+    }
+
+    /// P106-100 P8 (405 MHz) -> P0 (4004 MHz) as the original driver does it on that board
+    /// (mmiotrace 2026-12-13, lines 1806637-1809009): the P106-090 host steps without its
+    /// one-time VBIOS set-up and register fix-ups, around this board's two scripts.
+    #[inline(never)]
+    fn raise_mclk_p106_100(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+    ) -> Result<(), NvStatus> {
+        let res: Result<(), NvStatus> = (|| {
+            if transport.has_failed() {
+                return Err(INVALID_STATE);
+            }
+            self.mclk_touched = true;
+            Self::write_fbpa_050_gp106(io, false)?;
+            Self::latch_gp106_p0_transition(io)?;
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+            let n = self.write_static_seq(&gp106_p106_100::SEQ_P8_RETRAIN)?;
+            {
+                let seq_buf = self.seq_buf.as_ref().ok_or(INVALID_STATE)?;
+                Self::run_seq_words_in(seq_buf, io, transport, n, 0x10a)?;
+            }
+            if !Self::gp106_training_clean(io)? {
+                return Err(INVALID_STATE);
+            }
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+            io.write_register(gp106_mclk::PLL_CTRL_REG, gp106_mclk::PLL_CTRL_P0)?;
+            io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+            let n = self.write_static_seq(&gp106_p106_100::SEQ_P8_TO_P0)?;
+            {
+                let seq_buf = self.seq_buf.as_ref().ok_or(INVALID_STATE)?;
+                Self::run_seq_words_in(seq_buf, io, transport, n, 0x10b)?;
+            }
+            self.mclk_active_subp0 = gp106_mclk::SCOPE_TAG;
+            self.mclk_p0_active = true;
+            if !Self::gp106_training_clean(io)? {
+                return Err(INVALID_STATE);
+            }
+            Self::write_pairs(io, &gp106_mclk::FBPA_04XX_P0)?;
+            io.write_register(gp106_mclk::CLOCK_CTRL_137270, gp106_mclk::CLOCK_CTRL_P0)?;
+            Self::write_fbpa_050_gp106(io, true)?;
+            Ok(())
+        })();
+        if let Err(err) = res {
+            io.note(0x4c47_01df, err.0 | 0x0a00_0000);
+        }
+        gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res)
+    }
+
+    /// Copy a script table into the SEQ buffer and run it on the PMU.
+    #[inline(never)]
+    fn run_static_seq_in(
+        seq_buf: &mut ImageBuffer,
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        script: &[u32],
+        note: u32,
+    ) -> Result<(), NvStatus> {
+        let n = Self::write_seq_words_in(seq_buf, |w| {
+            let dst = w.get_mut(..script.len())?;
+            let mut index = 0usize;
+            while index < script.len() {
+                dst[index] = core::hint::black_box(script[index]);
+                index += 1;
+            }
+            Some(script.len())
+        })?;
+        Self::run_seq_words_in(seq_buf, io, transport, n, note).map(|_| ())
+    }
+
+    /// P106-100 P0 -> P8 as the original driver does it on that board (mmiotrace 2026-12-13,
+    /// lines 1971728-1973820): the low-speed `0x900050` set, the clock un-latch, the SAFE set, the
+    /// PLL script, the SAFE set twice, the retrain script, the SAFE set and the `0x900050` set
+    /// again. The host writes neither `0x132000` nor `0x137270`.
+    #[inline(never)]
+    fn lower_mclk_p106_100(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        seq_buf: &mut ImageBuffer,
+    ) -> Result<(), NvStatus> {
+        Self::write_fbpa_050_gp106(io, false)?;
+        Self::unlatch_gp106_p8_transition(io)?;
+        Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+        io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+        Self::run_static_seq_in(seq_buf, io, transport, &gp106_p106_100::SEQ_P0_TO_P8, 0x10c)?;
+        if !Self::gp106_training_clean(io)? {
+            return Err(INVALID_STATE);
+        }
+        Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+        Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+        io.write_register(gp106_mclk::SEQ_CTRL_REG, gp106_mclk::SEQ_CTRL_P8)?;
+        Self::run_static_seq_in(seq_buf, io, transport, &gp106_p106_100::SEQ_P8_SETTLE, 0x10d)?;
+        if !Self::gp106_training_clean(io)? {
+            return Err(INVALID_STATE);
+        }
+        Self::write_pairs(io, &gp106_mclk::FBPA_04XX_SAFE)?;
+        Self::write_fbpa_050_gp106(io, false)
+    }
+
     #[inline(never)]
     fn restore_mclk_p8_inner(
         io: &mut PmuIo<'_, '_>,
@@ -3590,6 +3750,21 @@ impl ClockHardware {
         }
         if !*mclk_p0_active {
             return Ok(());
+        }
+        if active_subp0 == gp106_mclk::SCOPE_TAG
+            && io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)? == gp106_p106_100::PCI_ID_P106_100
+        {
+            let res = Self::lower_mclk_p106_100(io, transport, seq_buf);
+            match res {
+                Ok(()) => {
+                    *mclk_p0_active = false;
+                }
+                Err(err) => {
+                    io.note(0x4c47_01df, err.0 | 0x8a00_0000);
+                    Self::log_mclk_restore_fault(io);
+                }
+            }
+            return res;
         }
         if active_subp0 == gp106_mclk::SCOPE_TAG {
             let res: Result<(), NvStatus> = (|| {

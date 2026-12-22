@@ -166,6 +166,18 @@ pub fn unload<S: Io>(
     Ok(outcome)
 }
 
+/// How to stop the PMU after a start that was refused part-way: by host reset only when the PMU
+/// no longer answers its queues, by its own detach command otherwise.
+///
+/// This is the original order (see the module text: detach first, the reset sequence after a
+/// failed detach). A PMU that is running does not take the host engine reset on GP104 and GP106:
+/// measured on a GTX 1070 (2026-12-13: CPUCTL and the interrupt mask unchanged after the reset
+/// write) and on a P106-100 (2026-12-22: the reset timed out with 0x65 after a start that a host
+/// check had refused, and the card could not be released without a reboot).
+pub const fn stop_by_reset_after_refused_start(transport_failed: bool) -> bool {
+    transport_failed
+}
+
 #[cfg(test)]
 #[path = "pmu_unload_tests.rs"]
 mod tests;

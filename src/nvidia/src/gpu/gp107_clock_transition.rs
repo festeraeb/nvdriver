@@ -254,7 +254,13 @@ pub fn boost_operating_point_formode(
     // boost index: stock reaches ~1885 MHz (raw FLL units 3770) while the
     // VBIOS boost row is only 2708 (1354 MHz). Target the highest VBIOS V/F
     // point within the P0 maximum instead of the lower base-boost entry.
-    let gpc_point = if rom_pci_device_id(rom) == Some(0x1c09) && !boost3_ladder {
+    //
+    // P106-100 (10de:1c07): the same rule gives the original driver's load point on that board.
+    // Its VBIOS boost row is 3012 MHz (800 mV), which the original driver holds only while
+    // idle with a client; under load it steps within half a second to the first curve point at
+    // the P0 maximum, 3822 MHz (1.04375 V on the curve of that session), and stays there
+    // (`gp106_p106_100` test `p106_100_operating_point_is_the_stock_load_point`).
+    let gpc_point = if matches!(rom_pci_device_id(rom), Some(0x1c09 | 0x1c07)) && !boost3_ladder {
         highest_point_at_or_below(
             &domains,
             &programs,

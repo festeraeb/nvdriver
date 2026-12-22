@@ -2188,11 +2188,13 @@ pub(crate) fn prepare_runtime_clock(
     let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
     let gp106 = chip == ChipId::Gp106;
     // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author) and GTX 1080 (10de:1b80).
-    // GP106: P106-090 (10de:1c09) only; uses the two-GPC GP107-style board path.
+    // GP106: P106-090 (10de:1c09, one GPC) and P106-100 (10de:1c07, VBIOS 86.06.58.00.1C, both
+    // GPCs: its groups built with the two-GPC builders equal the original driver's, boost row
+    // 3012 MHz = the original driver's first request on that board).
     let board_ids: &[u32] = match chip {
         ChipId::Gp102 => &[0x1b06_10de],
         ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de],
-        ChipId::Gp106 => &[0x1c09_10de],
+        ChipId::Gp106 => &[0x1c09_10de, 0x1c07_10de],
         _ => &[],
     };
     if !board_ids.is_empty() {

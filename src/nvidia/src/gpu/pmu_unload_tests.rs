@@ -76,3 +76,11 @@ fn compare_original_unload() {
     }
     assert_eq!(rows.len(), 11);
 }
+
+#[test]
+fn a_pmu_that_still_answers_is_detached_after_a_refused_start() {
+    // A host check refused the start; the queues work: the PMU's own detach stops it.
+    assert!(!super::stop_by_reset_after_refused_start(false));
+    // A command timed out (the PMU halted): only the host reset is left.
+    assert!(super::stop_by_reset_after_refused_start(true));
+}

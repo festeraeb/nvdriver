@@ -144,7 +144,9 @@ pub struct FanTables {
 }
 
 pub fn is_supported_device(pci_id: u32) -> bool {
-    matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_P106_090)
+    // P106-100 (`10de:1c07`): cooler and policy groups byte-identical to the original driver's
+    // (`p106_100_fan_groups_against_the_stock_surface`).
+    matches!(pci_id, PCI_ID_GTX_1080_TI | PCI_ID_P106_090) || pci_id == 0x1c07_10de
 }
 
 pub fn is_sane_pwm_period(pwm_period: u32) -> bool {
@@ -1057,5 +1059,65 @@ mod tests {
         assert_eq!(le32(&cooler, 0x1c), 1850);
         assert_eq!(le32(&cooler, 0x2c), 1000);
         assert_eq!(cooler[0x44], 1);
+    }
+}
+
+#[cfg(test)]
+mod p106_100_fixture {
+    extern crate std;
+
+    use super::*;
+
+    /// The cooler and policy groups built from the P106-100 (`10de:1c07`) VBIOS against the groups in
+    /// the PMU surface of the same board under the original driver (automatic fan).
+    /// `P106_BOARD_ROM`: raw PROM image. `P106_SURFACE`: read-only copy of the PMU surface (2026-12-13).
+    #[test]
+    #[ignore = "requires a P106-100 (10de:1c07) PROM image and a copy of its PMU surface under the original driver"]
+    fn p106_100_fan_groups_against_the_stock_surface() {
+        let raw = std::fs::read(std::env::var_os("P106_BOARD_ROM").unwrap()).unwrap();
+        let surface = std::fs::read(std::env::var_os("P106_SURFACE").unwrap()).unwrap();
+        let mut assembled = std::vec![0u8; raw.len().max(0x40000)];
+        let len = crate::gpu::gp107_voltage::assemble_prom_image(&raw, &mut assembled).unwrap();
+        // Registers the original driver read on the board (mmiotrace 2026-12-13): 0x10eb10, 0x204b0.
+        let tables = match FanTables::from_rom(&assembled[..len], 0x1c07_10de, 0x1900_03e8, 0x60) {
+            Ok(tables) => tables,
+            Err(reason) => panic!("fan tables refused: {}", reason as u32),
+        };
+        let mut cooler = std::vec![0u8; COOLER_GROUP_BYTES];
+        let mut policy = std::vec![0u8; POLICY_GROUP_BYTES];
+        tables.serialize_cooler(&mut cooler).unwrap();
+        tables.serialize_policy(&mut policy).unwrap();
+        let mut total = 0usize;
+        for (name, built, offset) in [
+            (
+                "cooler (class 0x16)",
+                &cooler,
+                COOLER_SURFACE_OFFSET as usize,
+            ),
+            (
+                "policy (class 0x17)",
+                &policy,
+                POLICY_SURFACE_OFFSET as usize,
+            ),
+        ] {
+            let stock = &surface[offset..offset + built.len()];
+            let differing: std::vec::Vec<usize> = (0..built.len())
+                .filter(|&at| built[at] != stock[at])
+                .collect();
+            total += differing.len();
+            std::eprintln!(
+                "P106-100 FAN {name}: {} bytes, {} differ",
+                built.len(),
+                differing.len()
+            );
+            for &at in differing.iter().take(40) {
+                std::eprintln!(
+                    "P106-100 FAN   +{at:#06x}: built {:02x} stock {:02x}",
+                    built[at],
+                    stock[at]
+                );
+            }
+        }
+        assert_eq!(total, 0, "fan groups differ from the original driver's");
     }
 }

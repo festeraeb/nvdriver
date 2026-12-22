@@ -222,6 +222,37 @@ mod tests {
 
     use super::*;
 
+    /// P106-100 (`10de:1c07`, VBIOS 86.06.58.00.1C). An owner-approved mmiotrace of the original
+    /// driver on this board (2026-12-13) shows its request at CUDA start: GPC2CLK 3,012,000 kHz at
+    /// 800,000 uV (XBAR 2,910,000, SYS 2,708,000).
+    #[test]
+    #[ignore = "requires a P106-100 (10de:1c07) raw PROM image in P106_BOARD_ROM"]
+    fn p106_100_boost_rows_and_bounds() {
+        let raw = std::fs::read(std::env::var_os("P106_BOARD_ROM").unwrap()).unwrap();
+        let mut assembled = std::vec![0u8; raw.len().max(0x40000)];
+        let len = gp107_voltage::assemble_prom_image(&raw, &mut assembled).unwrap();
+        let pstates = ClockPstates::from_rom(&assembled[..len]).unwrap();
+        let boost = pstates.boost_clock(0).unwrap();
+        let turbo = pstates.turbo_boost_clock(0);
+        let gpc = pstates.state_by_id(boost.pstate_id).unwrap().clocks[0];
+        std::eprintln!(
+            "P106-100 PSTATE highest_target {} boost {} MHz (pstate {}) turbo {:?} gpc bounds {}..{}",
+            pstates.highest_target(),
+            boost.frequency_mhz,
+            boost.pstate_id,
+            turbo.as_ref().map(|row| (row.frequency_mhz, row.pstate_id)),
+            gpc.min_mhz,
+            gpc.max_mhz
+        );
+        // The original driver's first request on this board.
+        const STOCK_REQUEST_MHZ: u32 = 3012;
+        assert_eq!(boost.frequency_mhz, STOCK_REQUEST_MHZ);
+        assert!(
+            u32::from(gpc.min_mhz) <= STOCK_REQUEST_MHZ
+                && STOCK_REQUEST_MHZ <= u32::from(gpc.max_mhz)
+        );
+    }
+
     #[test]
     #[ignore = "requires the board ROM and a transition descriptor log from NVIDIA's driver"]
     fn stock_board_pstate_clock_bounds() {

@@ -1982,6 +1982,7 @@ fn gp10x_clock_board(boot0: u32, pci_device_id: u32) -> bool {
             | (0x134, 0x1b82_10de)
             | (0x134, 0x1b80_10de)
             | (0x136, 0x1c09_10de)
+            | (0x136, 0x1c07_10de)
     )
 }
 
