@@ -144,8 +144,10 @@ class ExtractError(Exception):
 class Rodata:
     """The `.rodata` section of the kernel object, with descriptor decoding by canonical address."""
 
-    def __init__(self, path: Path):
-        elf = Elf64Relocatable.from_path(path)
+    def __init__(self, raw: bytes):
+        # The caller passes the bytes it checked against the reference digest. Reading the file again here
+        # could parse an object that was never checked.
+        elf = Elf64Relocatable(raw)
         self._index = elf.section_index(".rodata")
         self._data = elf.section_data(self._index)
         self._symbols = elf.symbols()
@@ -280,7 +282,7 @@ def main(argv=None) -> int:
         print("the kernel object is not the 580.178.04 build these records were taken from", file=sys.stderr)
         return 3
     try:
-        rodata = Rodata(source)
+        rodata = Rodata(data)
         chips = list(CHIPS) if arguments.chip == "all" else [arguments.chip]
         written = {chip: chip_files(rodata, chip) for chip in chips}
     except ExtractError as error:
