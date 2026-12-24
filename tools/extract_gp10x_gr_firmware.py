@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the GP102 / GP104 / GP106 graphics firmware files from the user's NVIDIA 580.178.04 driver.
 
-nvidia_rs requests twelve files per Pascal chip: nvidia/<chip>/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin
+The Pascal graphics bring-up in PR #332 requests twelve files per chip; nothing on master reads them yet: nvidia/<chip>/gr/{fecs,gpccs}_{bl,inst,data,sig}.bin
 and the four sw_*.bin tables. The linux-firmware copies date from 2016/17. On the P106-100 this was
 tested on, the old FECS code reports error 0x18 from a check of registers 0x21e58 and 0x21e5c and the
 card does not run CUDA. The stock 580.178.04 driver selects newer records for the same cards. This tool decodes exactly those
@@ -28,7 +28,8 @@ Output layout (little endian):
   <out>/nvidia/<chip>/gr/sw_bundle_init.bin, sw_ctx.bin, sw_nonctx.bin, sw_method_init.bin
       netlist regions 4, 5, 6 and 7, rows of {addr, data} (sw_ctx: {addr, 0, data})
 
-Install the result under /lib/firmware/updates (searched before /lib/firmware):
+Install the result under /lib/firmware/updates (searched before /lib/firmware). Nouveau loads the same
+file names and then gets these files too, which is untested: remove them before going back to nouveau.
   sudo mkdir -p /lib/firmware/updates
   sudo cp -r <out>/nvidia /lib/firmware/updates/
 """
