@@ -3099,10 +3099,18 @@ impl ClockHardware {
             strap: io.register(0x0010_1000)?,
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
+            timing: io.register(gp104_mclk::MEMORY_TIMING_REG)?,
         };
         let ok = gp104_mclk::gp104_gddr5_scope(&probe);
         io.note(0x4c47_0240, u32::from(ok) | ((probe.fbp_count & 0xff) << 8) | (probe.pci_id & 0xffff_0000));
         Ok(ok)
+    }
+
+    /// The traced GP104 board this GPU is, by PCI ID and memory timing; reads only.
+    #[inline(never)]
+    fn gp104_board(io: &mut PmuIo<'_, '_>) -> Result<Option<&'static gp104_mclk::Board>, NvStatus> {
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        Ok(gp104_mclk::board_for(pci_id, io.register(gp104_mclk::MEMORY_TIMING_REG)?))
     }
 
     /// Replays one traced GP104 transition (`gp104_mclk::UP_P8_TO_P0` / `DOWN_P0_TO_P8`).
@@ -3115,8 +3123,7 @@ impl ClockHardware {
         steps: &[gp104_mclk::Step],
     ) -> Result<(), NvStatus> {
         use gp104_mclk::Step;
-        let board = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?)
-            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        let board = Self::gp104_board(io)?.ok_or(NvStatus::NOT_SUPPORTED)?;
         for (index, step) in steps.iter().enumerate() {
             io.note(0x4c47_0241, index as u32);
             match *step {
@@ -3288,7 +3295,7 @@ impl ClockHardware {
             // sample taken right after the first one did not read back the clock).
             // A card fresh from power-on (no stock load this boot) takes the traced cold-load
             // steps instead (run42).
-            let Some(board) = gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) else {
+            let Some(board) = Self::gp104_board(io)? else {
                 io.note(0x4c47_0243, 4);
                 return Ok(());
             };
@@ -3396,7 +3403,7 @@ impl ClockHardware {
             return Ok(());
         }
         if active_subp0 == gp104_mclk::SCOPE_TAG {
-            let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
+            let down = match Self::gp104_board(io)? {
                 Some(board) => board.down,
                 None => return Err(NvStatus::NOT_SUPPORTED),
             };
