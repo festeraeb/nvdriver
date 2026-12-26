@@ -86,6 +86,12 @@ pub const MAX_BOOST3_VOLTAGE_UV: u32 = 1_068_750;
 pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
+
+/// The GPC2CLK ceiling in force: `MAX_BOOST3_GPC2_MHZ`, raised by the user's own clock offset.
+/// The ladder and the check of every move must use the same one.
+pub fn max_gpc2_mhz(user_delta_khz: i32) -> u16 {
+    MAX_BOOST3_GPC2_MHZ.saturating_add(u16::try_from(user_delta_khz / 1000).unwrap_or(0))
+}
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 /// Highest `gp10x_boost3_offset_mhz` (core clock; GPC2CLK moves by twice as much).
 pub const MAX_USER_OFFSET_MHZ: u32 = 200;
@@ -1289,7 +1295,7 @@ impl Boost3Ladder {
         let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
             .max_mhz
             .saturating_add(delta_mhz)
-            .min(MAX_BOOST3_GPC2_MHZ.saturating_add(user_mhz));
+            .min(max_gpc2_mhz(user_delta_khz));
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
 
@@ -3111,7 +3117,7 @@ mod gtx1070_fixture {
                 .unwrap()
         };
         let stock = top(&cfg, STOCK_VREL_UV);
-        for offset_mhz in [25, 50, 100, 200] {
+        for offset_mhz in [25, 50, 100, 150, 200] {
             cfg.set_user_offset(&rom, offset_mhz).unwrap();
             let tuned = top(&cfg, STOCK_VREL_UV);
             let cool = top(&cfg, effective_voltage_ceiling_uv(STOCK_VREL_UV, 950));
@@ -3128,6 +3134,8 @@ mod gtx1070_fixture {
             assert!(step_khz.abs_diff(offset_mhz * 2_000) <= 26_000);
             assert!(tuned.rail.target_uv <= stock.rail.target_uv.max(STOCK_VREL_UV));
             assert!(cool.rail.target_uv <= 950_000);
+            // The check of a move (`transition_operating_point`) must accept the top step.
+            assert!(tuned.clocks.gpc_khz <= u32::from(max_gpc2_mhz(cfg.user_delta_khz)) * 1000);
             let mut group = std::vec![0u8; gp107_clock_domains::GROUP_BYTES];
             domains
                 .serialize_group_with_gpc_delta(&mut group, cfg.total_delta_khz())
