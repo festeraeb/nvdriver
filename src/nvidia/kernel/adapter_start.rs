@@ -66,6 +66,9 @@ unsafe extern "C" {
     fn nv_rs_gp10x_fan_pmu() -> u32;
     fn nv_rs_gp10x_fan_pmu_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_boost3_offset_mhz() -> u32;
+    fn nv_rs_gp10x_boost3_power_w() -> u32;
+    fn nv_rs_gp10x_boost3_max_mv() -> u32;
     fn nv_rs_gp10x_boost3_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault_map_copy(
@@ -1680,6 +1683,21 @@ pub(crate) fn effective_gp10x_boost3(pci: *mut core::ffi::c_void) -> u32 {
         unsafe { nv_rs_gp10x_boost3() },
         nv_rs_gp10x_boost3_map_copy,
     )
+}
+
+/// Clock offset of the `gp10x_boost3_offset_mhz` parameter (core MHz, fixed at load).
+pub(crate) fn gp10x_boost3_offset_mhz() -> u32 {
+    unsafe { nv_rs_gp10x_boost3_offset_mhz() }
+}
+
+/// Power limit of the `gp10x_boost3_power_w` parameter (0 = the board's rated power).
+pub(crate) fn gp10x_boost3_power_w() -> u32 {
+    unsafe { nv_rs_gp10x_boost3_power_w() }
+}
+
+/// Voltage ceiling of the `gp10x_boost3_max_mv` parameter (0 = the VBIOS ceiling).
+pub(crate) fn gp10x_boost3_max_mv() -> u32 {
+    unsafe { nv_rs_gp10x_boost3_max_mv() }
 }
 
 #[inline(never)]

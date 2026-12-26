@@ -190,6 +190,13 @@ impl<'a> ClockDomains<'a> {
         self.serialize_group_with_gpc_delta(out, 0)
     }
 
+    /// Lowest and highest overclock offset (kHz) that the VBIOS allows on domain 0 (GPC2CLK).
+    pub fn gpc_delta_limits_khz(&self) -> Option<(i32, i32)> {
+        let record = self.records.first()?;
+        let khz = |low: u8, high: u8| i32::from(i16::from_le_bytes([low, high])) * 1000;
+        Some((khz(record[3], record[4]), khz(record[5], record[6])))
+    }
+
     /// Write the class 0x01 packet with an optional VBIOS factory OC offset (kHz) on domain 0 (GPC2CLK).
     pub fn serialize_group_with_gpc_delta(
         &self,

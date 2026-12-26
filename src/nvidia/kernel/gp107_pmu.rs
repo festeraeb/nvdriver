@@ -559,7 +559,13 @@ impl BoardGroups {
             let boot0 = guard.read(0x0000_0000)?;
             let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
             gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
-                .map_or(0, |cfg| cfg.factory_delta_khz)
+                .map_or(0, |mut cfg| {
+                    let _ = cfg.set_user_offset(
+                        image.bytes(),
+                        crate::adapter_start::gp10x_boost3_offset_mhz(),
+                    );
+                    cfg.total_delta_khz()
+                })
         } else {
             0
         };
@@ -1593,13 +1599,19 @@ impl Session {
         }
         let boot0 = io.register(0x0000_0000)?;
         let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-        let cfg = match gp10x_boost3::Boost3VbiosConfig::from_rom(tables.rom, boot0, pci_id) {
+        let mut cfg = match gp10x_boost3::Boost3VbiosConfig::from_rom(tables.rom, boot0, pci_id) {
             Ok(cfg) => cfg,
             Err(reason) => {
                 io.note(0x4c47_0260, reason as u32);
                 return Ok(None);
             }
         };
+        // The same decision as when the clock groups were built. A refused offset leaves the clocks
+        // as the original driver sets them, and says so.
+        let offset_mhz = crate::adapter_start::gp10x_boost3_offset_mhz();
+        if let Err(status) = cfg.set_user_offset(tables.rom, offset_mhz) {
+            io.note(0x4c47_0266, status.0);
+        }
         let (pmgr_status, idle_power_mw) = match Self::init_pmgr_power(io, transport, cfg.ina3221) {
             Ok(pair) => pair,
             Err(err) => {
@@ -1654,6 +1666,7 @@ impl Session {
             status.bytes(),
             rated_peak,
             cfg.factory_delta_khz,
+            cfg.user_delta_khz,
             vrel_uv,
         ) {
             Ok(n) if n >= 2 => n,
@@ -2586,10 +2599,10 @@ impl ClockHardware {
             }
         }
         let rated_point = b3.rated_point;
-        let delta = b3.cfg.factory_delta_khz;
+        let (factory, user) = (b3.cfg.factory_delta_khz, b3.cfg.user_delta_khz);
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder
-            .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
+            .populate_from_curve(rom, fll, vf_bytes, rated_point, factory, user, vrel)
             .map(|_| ())
     }
 
@@ -2602,7 +2615,7 @@ impl ClockHardware {
         if self.mclk_restore_failed || self.thermal_guard.is_latched() || transport.has_failed() {
             return;
         }
-        let Some((cfg, last_step_ns, last_refresh_ns, faulted, latched, rated, consec_failures)) =
+        let Some((mut cfg, last_step_ns, last_refresh_ns, faulted, latched, rated, consec_failures)) =
             self.boost3.as_ref().map(|b3| {
                 (
                     b3.cfg,
@@ -2620,6 +2633,11 @@ impl ClockHardware {
         if faulted {
             return;
         }
+        // Both can change while the driver runs. From here on "rated" is the limit in force.
+        cfg.rated_power_mw = gp10x_boost3::effective_power_limit_mw(
+            &cfg,
+            crate::adapter_start::gp10x_boost3_power_w(),
+        );
         let pci = io.aperture.guard.pci_token();
         let now = io.clock.monotonic_ns();
         if !self.raised {
@@ -2761,7 +2779,11 @@ impl ClockHardware {
                 return;
             };
             let len = b3.ladder().len();
-            let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
+            let ceiling_uv = gp10x_boost3::effective_voltage_ceiling_uv(
+                b3.vrel_uv,
+                crate::adapter_start::gp10x_boost3_max_mv(),
+            );
+            let cap_idx = b3.ladder().cap_index_for_voltage(ceiling_uv);
             let outcome = b3.gov.step_checked(
                 temp_c,
                 power_mw,

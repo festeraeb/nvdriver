@@ -87,6 +87,8 @@ pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
+/// Highest `gp10x_boost3_offset_mhz` (core clock; GPC2CLK moves by twice as much).
+pub const MAX_USER_OFFSET_MHZ: u32 = 200;
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
@@ -598,8 +600,39 @@ pub struct Boost3VbiosConfig {
     pub factory_delta_khz: i32,
     pub rel_vfe_idx: u8,
     pub rated_power_mw: u32,
+    /// Lowest and highest TOTAL_GPU power limit of the board's own VBIOS.
+    pub power_range_mw: (u32, u32),
     pub thermal_target_c: u32,
     pub ina3221: Ina3221Config,
+    /// User clock offset on GPC2CLK, on top of `factory_delta_khz`. 0 = as the original driver.
+    pub user_delta_khz: i32,
+}
+
+/// Power limit for a `gp10x_boost3_power_w` value: 0 = the rated power of the board, anything
+/// else is held inside the range of the board's own VBIOS.
+pub const fn effective_power_limit_mw(cfg: &Boost3VbiosConfig, power_w: u32) -> u32 {
+    let (min_mw, max_mw) = cfg.power_range_mw;
+    let asked = power_w.saturating_mul(1000);
+    if power_w == 0 {
+        cfg.rated_power_mw
+    } else if asked < min_mw {
+        min_mw
+    } else if asked > max_mw {
+        max_mw
+    } else {
+        asked
+    }
+}
+
+/// Voltage ceiling for a `gp10x_boost3_max_mv` value: it can only lower the ceiling that the
+/// VBIOS voltage equation gives. 0 = no change.
+pub const fn effective_voltage_ceiling_uv(vrel_uv: u32, max_mv: u32) -> u32 {
+    let asked = max_mv.saturating_mul(1000);
+    if max_mv != 0 && asked < vrel_uv {
+        asked
+    } else {
+        vrel_uv
+    }
 }
 
 fn read_u16(bytes: &[u8], off: usize) -> Option<u16> {
@@ -708,7 +741,12 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_rated_power_mw(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<u32, Boost3Refusal> {
+/// `(min, rated, max)` of the TOTAL_GPU power policy.
+fn parse_power_policy_mw(
+    rom: &[u8],
+    perf: &[u8],
+    pci_id: u32,
+) -> Result<(u32, u32, u32), Boost3Refusal> {
     let (min_floor_mw, rated_ceiling_mw, max_ceiling_mw) = power_policy_bounds(pci_id);
     let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
@@ -736,7 +774,7 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<u32, Boo
             {
                 return Err(Boost3Refusal::PowerPolicyTable);
             }
-            return Ok(rated_mw.min(rated_ceiling_mw));
+            return Ok((min_mw, rated_mw.min(rated_ceiling_mw), max_mw));
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
@@ -878,16 +916,46 @@ impl Boost3VbiosConfig {
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let rated_power_mw = parse_rated_power_mw(rom, perf, pci_id)?;
+        let (min_power_mw, rated_power_mw, max_power_mw) =
+            parse_power_policy_mw(rom, perf, pci_id)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
             factory_delta_khz,
             rel_vfe_idx,
             rated_power_mw,
+            power_range_mw: (min_power_mw, max_power_mw),
             thermal_target_c,
             ina3221,
+            user_delta_khz: 0,
         })
+    }
+
+    /// Add a user clock offset (core MHz). Refused, with the configuration unchanged, above
+    /// [`MAX_USER_OFFSET_MHZ`] or when the sum with the factory offset leaves the overclock range
+    /// that the VBIOS gives for the clock domain.
+    pub fn set_user_offset(&mut self, rom: &[u8], offset_mhz: u32) -> Result<(), NvStatus> {
+        if offset_mhz == 0 {
+            self.user_delta_khz = 0;
+            return Ok(());
+        }
+        if offset_mhz > MAX_USER_OFFSET_MHZ {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let user_khz = offset_mhz as i32 * 2_000;
+        let (min_khz, max_khz) = ClockDomains::from_rom(rom)?
+            .gpc_delta_limits_khz()
+            .ok_or(NvStatus::NOT_SUPPORTED)?;
+        if !(min_khz..=max_khz).contains(&(self.factory_delta_khz + user_khz)) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.user_delta_khz = user_khz;
+        Ok(())
+    }
+
+    /// Factory and user offset on GPC2CLK.
+    pub const fn total_delta_khz(&self) -> i32 {
+        self.factory_delta_khz + self.user_delta_khz
     }
 }
 
@@ -1189,6 +1257,9 @@ impl Boost3Ladder {
     /// strictly from PMU-evaluated VF points shifted by `factory_delta_khz` (when present in
     /// VBIOS BIT `P` +0x98), clamped to `min(pstate0.gpc.max_mhz + delta, MAX_BOOST3_GPC2_MHZ)`
     /// and `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
+    ///
+    /// `user_delta_khz` is the user's clock offset. It raises the clock of each point and the clock
+    /// ceiling. The voltages stay those of the curve.
     #[inline(never)]
     pub fn populate_from_curve(
         &mut self,
@@ -1197,6 +1268,7 @@ impl Boost3Ladder {
         status: &[u8],
         rated_peak: OperatingPoint,
         factory_delta_khz: i32,
+        user_delta_khz: i32,
         vrel_uv: u32,
     ) -> Result<usize, NvStatus> {
         let pstates = ClockPstates::from_rom(rom)?;
@@ -1210,11 +1282,14 @@ impl Boost3Ladder {
             .and_then(|d| d.program_range)
             .ok_or(NvStatus::NOT_SUPPORTED)?;
 
-        let delta_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
+        let user_mhz = u16::try_from(user_delta_khz / 1000).unwrap_or(0);
+        let delta_mhz = u16::try_from(factory_delta_khz / 1000)
+            .unwrap_or(0)
+            .saturating_add(user_mhz);
         let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
             .max_mhz
             .saturating_add(delta_mhz)
-            .min(MAX_BOOST3_GPC2_MHZ);
+            .min(MAX_BOOST3_GPC2_MHZ.saturating_add(user_mhz));
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
 
@@ -1606,6 +1681,34 @@ mod tests {
             parse(90_000, 190_000, 200_000, PCI_ID_GTX_1070),
             Ok(180_000)
         );
+    }
+
+    #[test]
+    fn user_power_limit_and_voltage_ceiling_stay_inside_the_vbios_limits() {
+        let mut rom = make_synthetic_gp102_rom(0, 151_000, 83, 5);
+        set_power_policy(&mut rom, 76_000, 151_000, 170_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
+        assert_eq!(cfg.power_range_mw, (76_000, 170_000));
+        assert_eq!(cfg.total_delta_khz(), cfg.factory_delta_khz);
+        for (asked_w, limit_mw) in [
+            (0, 151_000),
+            (1, 76_000),
+            (120, 120_000),
+            (170, 170_000),
+            (171, 170_000),
+            (u32::MAX, 170_000),
+        ] {
+            assert_eq!(
+                effective_power_limit_mw(&cfg, asked_w),
+                limit_mw,
+                "{asked_w} W"
+            );
+        }
+        // The ceiling can only go down.
+        assert_eq!(effective_voltage_ceiling_uv(1_062_500, 0), 1_062_500);
+        assert_eq!(effective_voltage_ceiling_uv(1_062_500, 950), 950_000);
+        assert_eq!(effective_voltage_ceiling_uv(1_062_500, 1_200), 1_062_500);
+        assert_eq!(effective_voltage_ceiling_uv(1_062_500, u32::MAX), 1_062_500);
     }
 
     #[test]
@@ -2420,7 +2523,7 @@ mod tests {
         let mut ladder = Boost3Ladder::empty();
         // Ask with huge vrel_uv (1.2V) -> must still clamp strictly at MAX_BOOST3_VOLTAGE_UV!
         let n = ladder
-            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 1_200_000)
+            .populate_from_curve(&rom, &fll_group, &status, rated, 152_000, 0, 1_200_000)
             .unwrap();
         assert!(n >= 5);
         assert_eq!(ladder.get(0), Some(rated));
@@ -2944,6 +3047,7 @@ mod gtx1070_fixture {
                     &status,
                     rated,
                     cfg.factory_delta_khz,
+                    0,
                     STOCK_VREL_UV,
                 )
                 .unwrap();
@@ -2967,6 +3071,77 @@ mod gtx1070_fixture {
             );
             assert_eq!(top.rail.target_uv, target_uv, "{curve}");
         }
+    }
+
+    /// A user offset raises every clock above the rated point by the same step at the voltage the
+    /// curve has there, and the CLK_DOMAIN group carries factory + user offset where the original
+    /// driver writes the factory offset.
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) PROM image and the curves the PMU returned under the original driver"]
+    fn gtx1070_user_offset_moves_the_clock_not_the_voltage() {
+        let rom = rom();
+        let mut cfg = Boost3VbiosConfig::from_rom(&rom, BOOT0, PCI_ID_GTX_1070).unwrap();
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        std::eprintln!(
+            "GTX1070 OC range {:?} kHz, power {:?} mW",
+            domains.gpc_delta_limits_khz(),
+            cfg.power_range_mw
+        );
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll).unwrap();
+        assert_eq!(gp10x_gpc_absent::drop_fll_controller(&mut fll, 3), Ok(true));
+        let status = status_from_curve("load-start.txt");
+        let rated = gp107_clock_transition::boost_operating_point(&rom, &fll, &status).unwrap();
+        let top = |cfg: &Boost3VbiosConfig, ceiling_uv| {
+            let mut ladder = Boost3Ladder::empty();
+            ladder
+                .populate_from_curve(
+                    &rom,
+                    &fll,
+                    &status,
+                    rated,
+                    cfg.factory_delta_khz,
+                    cfg.user_delta_khz,
+                    STOCK_VREL_UV,
+                )
+                .unwrap();
+            assert_eq!(ladder.get(0), Some(rated));
+            ladder
+                .get(ladder.cap_index_for_voltage(ceiling_uv))
+                .unwrap()
+        };
+        let stock = top(&cfg, STOCK_VREL_UV);
+        for offset_mhz in [25, 50, 100, 200] {
+            cfg.set_user_offset(&rom, offset_mhz).unwrap();
+            let tuned = top(&cfg, STOCK_VREL_UV);
+            let cool = top(&cfg, effective_voltage_ceiling_uv(STOCK_VREL_UV, 950));
+            std::eprintln!(
+                "GTX1070 OC +{offset_mhz}: {} -> {} kHz at {} uV; ceiling 950 mV: {} kHz at {} uV",
+                stock.clocks.gpc_khz,
+                tuned.clocks.gpc_khz,
+                tuned.rail.target_uv,
+                cool.clocks.gpc_khz,
+                cool.rail.target_uv
+            );
+            let step_khz = tuned.clocks.gpc_khz - stock.clocks.gpc_khz;
+            // The clock grid is 13 MHz on GPC2CLK.
+            assert!(step_khz.abs_diff(offset_mhz * 2_000) <= 26_000);
+            assert!(tuned.rail.target_uv <= stock.rail.target_uv.max(STOCK_VREL_UV));
+            assert!(cool.rail.target_uv <= 950_000);
+            let mut group = std::vec![0u8; gp107_clock_domains::GROUP_BYTES];
+            domains
+                .serialize_group_with_gpc_delta(&mut group, cfg.total_delta_khz())
+                .unwrap();
+            let delta = 51_000 + offset_mhz as i32 * 2_000;
+            assert!(group
+                .windows(4)
+                .any(|word| word == delta.to_le_bytes().as_slice()));
+        }
+        // Refused, and the offset in force stays.
+        assert!(cfg.set_user_offset(&rom, MAX_USER_OFFSET_MHZ + 1).is_err());
+        assert_eq!(cfg.user_delta_khz, 400_000);
+        cfg.set_user_offset(&rom, 0).unwrap();
+        assert_eq!(top(&cfg, STOCK_VREL_UV), stock);
     }
 
     /// The INA3221 the governor reads power from is the device the original driver sets up: the

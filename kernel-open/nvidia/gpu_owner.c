@@ -237,6 +237,18 @@ static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
 MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) / GTX 1080 (10de:1b80) / GTX 1070 (10de:1b81) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled; overridable per-BDF via gp10x_boost3_map)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
+static unsigned int gp10x_boost3_offset_mhz = 0;
+module_param(gp10x_boost3_offset_mhz, uint, 0444);
+MODULE_PARM_DESC(gp10x_boost3_offset_mhz, "Overclock: core clock offset in MHz at the same voltage, on every card that runs gp10x_boost3 (0=as the original driver, up to 200 and never past the VBIOS overclock range; a refused value is ignored and logged)");
+u32 nv_rs_gp10x_boost3_offset_mhz(void) { return READ_ONCE(gp10x_boost3_offset_mhz); }
+static unsigned int gp10x_boost3_power_w = 0;
+module_param(gp10x_boost3_power_w, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_power_w, "Power limit in W for every card that runs gp10x_boost3, held inside the range of the board's own VBIOS (0=its rated power; can be changed at run time)");
+u32 nv_rs_gp10x_boost3_power_w(void) { return READ_ONCE(gp10x_boost3_power_w); }
+static unsigned int gp10x_boost3_max_mv = 0;
+module_param(gp10x_boost3_max_mv, uint, 0644);
+MODULE_PARM_DESC(gp10x_boost3_max_mv, "Core voltage ceiling in mV for gp10x_boost3; it can only lower the VBIOS ceiling (0=no change; can be changed at run time)");
+u32 nv_rs_gp10x_boost3_max_mv(void) { return READ_ONCE(gp10x_boost3_max_mv); }
 static char gp10x_boost3_map[256] = "";
 module_param_string(gp10x_boost3_map, gp10x_boost3_map, sizeof(gp10x_boost3_map), 0444);
 MODULE_PARM_DESC(gp10x_boost3_map, "Optional per-PCI-BDF GP102 Boost 3.0 overrides, e.g. '0000:01:00.0=1,02:00.0=0' (absent entry uses gp10x_boost3)");
