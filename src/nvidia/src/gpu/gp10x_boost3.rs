@@ -99,11 +99,15 @@ pub const GP104_MIN_POWER_LIMIT_MW: u32 = 90_000;
 pub const GP104_MAX_RATED_POWER_MW: u32 = 180_000;
 pub const GP104_MAX_POWER_LIMIT_MW: u32 = 252_000;
 
-/// GTX 1070 (`10de:1b81`) TOTAL_GPU power policy bounds. Its VBIOS 86.04.26.00.89 (BIT `P`
-/// +0x2c, entry 2, type 0x21) reads min 76,000 / rated 151,000 / max 170,000 mW.
+/// GTX 1070 (`10de:1b81`) TOTAL_GPU power policy bounds. Boards with this PCI ID differ (BIT `P`
+/// +0x2c, type 0x21, min / rated / max mW):
+/// - VBIOS 86.04.26.00.89: 76,000 / 151,000 / 170,000
+/// - VBIOS 86.04.26.00.AE (Gigabyte 1458:3703): 90,000 / 180,000 / 200,000
+///
+/// The bounds span both. The governor uses the rated power of the board's own VBIOS.
 pub const GTX1070_MIN_POWER_LIMIT_MW: u32 = 76_000;
-pub const GTX1070_MAX_RATED_POWER_MW: u32 = 151_000;
-pub const GTX1070_MAX_POWER_LIMIT_MW: u32 = 170_000;
+pub const GTX1070_MAX_RATED_POWER_MW: u32 = 180_000;
+pub const GTX1070_MAX_POWER_LIMIT_MW: u32 = 200_000;
 
 /// `(min floor, rated ceiling, max ceiling)` accepted for this board's TOTAL_GPU power policy.
 pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
@@ -1568,27 +1572,40 @@ mod tests {
     }
 
     #[test]
-    fn gtx1070_power_policy_bounds_match_its_vbios() {
-        // Power policy entry 2 (type 0x21) of the GTX 1070 VBIOS 86.04.26.00.89: 76 W / 151 W / 170 W.
-        let mut rom = make_synthetic_gp102_rom(0, 151_000, 83, 5);
-        set_power_policy(&mut rom, 76_000, 151_000, 170_000);
-        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
-        assert_eq!(cfg.rated_power_mw, 151_000);
+    fn gtx1070_power_policy_bounds_match_both_known_vbioses() {
+        let parse = |min, rated, max, pci_id| {
+            let mut rom = make_synthetic_gp102_rom(0, 151_000, 83, 5);
+            set_power_policy(&mut rom, min, rated, max);
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, pci_id).map(|cfg| cfg.rated_power_mw)
+        };
+        // VBIOS 86.04.26.00.89 and 86.04.26.00.AE: each board keeps its own rated power.
+        assert_eq!(
+            parse(76_000, 151_000, 170_000, PCI_ID_GTX_1070),
+            Ok(151_000)
+        );
+        assert_eq!(
+            parse(90_000, 180_000, 200_000, PCI_ID_GTX_1070),
+            Ok(180_000)
+        );
         // The 1070 Ti / 1080 gate keeps its 90 W floor.
         assert_eq!(
-            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI),
+            parse(76_000, 151_000, 170_000, PCI_ID_GTX_1070_TI),
             Err(Boost3Refusal::PowerPolicyTable)
         );
-        // A table with a max above the board's 170 W is refused.
-        set_power_policy(&mut rom, 76_000, 151_000, 180_000);
+        // Outside the two known boards: a lower min or a higher max is refused, a higher rated
+        // power is clamped.
         assert_eq!(
-            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070),
+            parse(75_999, 151_000, 170_000, PCI_ID_GTX_1070),
             Err(Boost3Refusal::PowerPolicyTable)
         );
-        // A rated limit above 151 W is clamped to 151 W.
-        set_power_policy(&mut rom, 76_000, 160_000, 170_000);
-        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
-        assert_eq!(cfg.rated_power_mw, 151_000);
+        assert_eq!(
+            parse(90_000, 180_000, 200_001, PCI_ID_GTX_1070),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        assert_eq!(
+            parse(90_000, 190_000, 200_000, PCI_ID_GTX_1070),
+            Ok(180_000)
+        );
     }
 
     #[test]
