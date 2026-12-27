@@ -101,6 +101,7 @@ pub fn first_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; R
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => [675_000, 681_250],
         (0, 0x09, 0, 0) => [712_500, 718_750],
+        (0, 0x01, 0, 0) => [700_000, 706_250],
         _ => [712_500, 718_750],
     }
 }
@@ -117,6 +118,7 @@ pub fn second_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; 
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => [681_250, 681_250],
         (0, 0x09, 0, 0) => [712_500, 718_750],
+        (0, 0x01, 0, 0) => [700_000, 706_250],
         _ => [712_500, 718_750],
     }
 }

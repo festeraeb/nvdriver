@@ -1491,3 +1491,18 @@ mod tests {
         assert_eq!(Image::parse(&good[..10]), Err(ImageError::Length));
     }
 }
+
+#[cfg(test)]
+mod card01_image {
+    extern crate std;
+    #[test]
+    fn card_01_image_parses() {
+        let Ok(path) = std::env::var("GP100_IMAGE_01") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let image = super::Image::parse(&bytes).unwrap();
+        assert!(image.record(40).is_some());
+        std::println!("image {} bytes accepted", bytes.len());
+    }
+}

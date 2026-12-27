@@ -94,6 +94,7 @@ pub fn ladder(domain: u16, bus: u8, device: u8, function: u8) -> Option<&'static
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(&LADDER_0A),
         (0, 0x09, 0, 0) => Some(&LADDER_09),
+        (0, 0x01, 0, 0) => Some(&LADDER_01),
         _ => None,
     }
 }
@@ -323,6 +324,7 @@ pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(800_000),
         (0, 0x09, 0, 0) => Some(850_000),
+        (0, 0x01, 0, 0) => Some(800_000),
         _ => None,
     }
 }
@@ -383,6 +385,7 @@ pub fn evaluated_range(
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some([[675_972, 678_628], [681_505, 684_161]]),
         (0, 0x09, 0, 0) => Some([[706_922, 710_605], [711_654, 715_337]]),
+        (0, 0x01, 0, 0) => Some([[693_232, 694_058], [698_560, 699_386]]),
         _ => None,
     }
 }
@@ -706,7 +709,8 @@ pub fn plan(domain: u16, bus: u8, device: u8, function: u8, top: PlanTop) -> Opt
     };
     Some(Plan {
         rungs,
-        top: at(PLAN_TOP_KHZ)?,
+        // Card 01 was never sent the 2531000 point; 2505000 is the one below it, same voltage.
+        top: at(PLAN_TOP_KHZ).or_else(|| at(2_505_000))?,
         high,
         margin_uv: PLAN_MARGIN_STEPS * STEP_UV,
         outer_uv,
@@ -971,6 +975,17 @@ pub const LADDER_09: [Rung; 47] = [
     rung([2_556_000, 2_505_000, 2_455_000, 2_278_000], [800_000, 800_000], [800_000, 800_000], 4),
     rung([2_581_000, 2_556_000, 2_505_000, 2_328_000], [812_500, 812_500], [812_500, 812_500], 1),
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [831_250, 831_250], [831_250, 831_250], 6),
+];
+
+/// Card 01 (PCI 0000:01:00.0, a third card in a virtual machine): the points NVIDIA's driver
+/// sent it in two recorded sessions at 22 to 25 C; its regulators peaked at 800 mV.
+#[rustfmt::skip]
+pub const LADDER_01: [Rung; 5] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [700_000, 706_250], [700_000, 706_250], 2),
+    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [731_250, 731_250], [731_250, 731_250], 2),
+    rung([2_505_000, 2_505_000, 2_455_000, 2_252_000], [762_500, 762_500], [762_500, 762_500], 1),
+    rung([2_632_000, 2_607_000, 2_556_000, 2_379_000], [793_750, 793_750], [793_750, 793_750], 1),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [793_750, 793_750], [793_750, 793_750], 6),
 ];
 
 /// Controllers-on test mode (`gp100_pmu_ctrl`): the highest voltage on either regulator of
@@ -2287,6 +2302,34 @@ mod tests {
             let back = hub_checked(read);
             assert!(back.is_none() || back == Some(HUB_IDLE));
             assert_eq!(back.is_none(), read == Some(HUB_P0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod card01_tests {
+    use super::*;
+
+    /// Card 01: stage 1 and 2 pass every check of the plan, the targets stay at or below the
+    /// highest voltage stock's regulators showed, and the card's own evaluation fits.
+    #[test]
+    fn card_01_plan_passes_its_checks() {
+        let plan = plan(0, 1, 0, 0, PlanTop::Stock).unwrap();
+        assert_eq!(plan.rungs[plan.top].clocks[0], 2_505_000);
+        assert_eq!(plan.rungs[plan.aim()].clocks[0], 2_657_000);
+        assert_eq!(plan.outer_uv, 800_000);
+        for rung in [0, plan.top, plan.aim()] {
+            for rail in plan.point(rung).unwrap().rails {
+                assert!(rail.target_uv <= 800_000);
+            }
+        }
+        plan.check(&plan.rungs[0].point(), [800_000; RAILS])
+            .unwrap();
+        for own in [[693_232, 698_560], [694_058, 699_386]] {
+            let words = [1_068_750, own[0], 1_125_000, 1_068_750, own[1], 1_125_000];
+            ladder_fits(LADDER_VENDOR, LADDER_DEVICE, (0, 1, 0, 0), Some(words)).unwrap();
+            assert!(ladder_fits(LADDER_VENDOR, LADDER_DEVICE, (0, 9, 0, 0), Some(words)).is_err());
+            assert!(ladder_fits(LADDER_VENDOR, LADDER_DEVICE, (0, 10, 0, 0), Some(words)).is_err());
         }
     }
 }

@@ -27,6 +27,7 @@ const DUTY_MASK: u32 = 0x7fff_ffff;
 pub fn duty_cap(domain: u16, bus: u8, device: u8, function: u8) -> u32 {
     match (domain, bus, device, function) {
         (0, 0x09, 0, 0) => 68,
+        (0, 0x01, 0, 0) => 65,
         (0, 0x0a, 0, 0) => 62,
         _ => 62,
     }
