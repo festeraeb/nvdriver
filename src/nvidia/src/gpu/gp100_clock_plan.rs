@@ -327,6 +327,30 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn gp100_clock_plan_is_never_above_a_sixth_card() {
+        let plan = plan(&p100()).unwrap();
+        // [O] Sent by NVIDIA's 580.178.04 to another P100 PCIe 16 GB (VBIOS 86.00.41.00.06), MHz:
+        // GPC2, XBAR2, LTC2, SYS2. At 2505 and 2632 the slaves belong to the next GPC clock.
+        for (point, same) in [
+            ([810u32, 1544, 1544, 1670], true),
+            ([2379, 2354, 2303, 2126], true),
+            ([2505, 2505, 2455, 2252], false),
+            ([2632, 2607, 2556, 2379], false),
+            ([2657, 2607, 2556, 2379], true),
+        ] {
+            let ours = plan.point_khz(point[0] * 1000);
+            let sent = point.map(|mhz| mhz * 1000);
+            assert_eq!(ours == sent, same, "{point:?}");
+            assert_eq!(ours[GPC], sent[GPC]);
+            for clock in 0..CLOCKS.len() {
+                assert!(ours[clock] <= sent[clock], "{point:?}");
+                // At most three steps of 405 / 16 MHz, sent as whole MHz.
+                assert!(sent[clock] - ours[clock] <= 76_000, "{point:?}");
+            }
+        }
+    }
+
+    #[test]
     fn gp100_clock_plan_stays_between_p0_nominal_and_maximum() {
         let plan = plan(&p100()).unwrap();
         let (rest, top) = (plan.point_khz(0), plan.point_khz(u32::MAX));
